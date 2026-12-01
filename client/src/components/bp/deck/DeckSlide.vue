@@ -161,8 +161,8 @@ const ax = (s: string) => { const t = (s || '').replace(/（.*?）|\(.*?\)/g, ''
         <div v-else-if="s.kind === 'consistency'" class="g-split">
           <div class="cs-l">
             <div class="stat a risk" style="--i:2"><b><Num :v="d.counts.conflict" :still="still" /></b><span>处前后不一致</span></div>
-            <div class="stat a good" style="--i:3"><b><Num :v="d.counts.consistent" :still="still" /></b><span>项前后一致</span></div>
-            <div class="stat a info" style="--i:4"><b><Num :v="d.counts.single" :still="still" /></b><span>项只出现一次</span></div>
+            <div class="stat a good" style="--i:3"><b><Num :v="d.counts.single" :still="still" /></b><span>项关键单点</span></div>
+            <div class="stat a info" style="--i:4"><b><Num :v="d.counts.omitted" :still="still" /></b><span>项低优先级未展示</span></div>
           </div>
           <div class="cs-r">
             <div v-for="(c, i) in d.conflicts" :key="i" class="cf a" :style="{ '--i': i + 3 }">
@@ -172,7 +172,7 @@ const ax = (s: string) => { const t = (s || '').replace(/（.*?）|\(.*?\)/g, ''
               </div>
               <p>{{ c.impact }}</p>
             </div>
-            <div v-if="!d.conflicts.length" class="empty a" style="--i:3">BP 里同一个数字在不同页的写法都对得上。</div>
+            <div v-if="!d.conflicts.length" class="empty a" style="--i:3">本次重点审计未发现数字口径冲突。</div>
           </div>
         </div>
 

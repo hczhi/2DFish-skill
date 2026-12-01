@@ -14,6 +14,11 @@ import { bpMethod, CONSISTENCY_SLOT, CONSISTENCY_METHOD } from './prompts.js';
 
 const MAX_TOKENS = 16_000;
 const AI_TIMEOUT_MS = 240_000;
+const MAX_CONFLICT_ITEMS = 12;
+const MAX_SINGLE_ITEMS = 5;
+const MAX_METRIC_CHARS = 40;
+const MAX_QUOTE_CHARS = 60;
+const MAX_IMPACT_CHARS = 120;
 
 export type ConsistencyStatus = 'conflict' | 'consistent' | 'single';
 export type Severity = '致命' | '重要' | '可选';
@@ -31,34 +36,39 @@ export interface ConsistencyItem {
 export interface Consistency {
   items: ConsistencyItem[];
   counts: Record<ConsistencyStatus, number>;
+  /** 核验通过但因展示上限未纳入结果的条目数。 */
+  omitted: number;
   /** 模型报了、但原文核不上被丢掉的条目（指标名）。 */
   dropped: string[];
   promptSource: 'skill' | 'default';
 }
 
-const STATUSES = new Set<ConsistencyStatus>(['conflict', 'consistent', 'single']);
 const SEVERITIES = new Set<Severity>(['致命', '重要', '可选']);
 
 /** 纯函数：模型原始输出 → 核验过的交叉表。测试直接调它。 */
 export function buildConsistency(parsed: any, text: string): Omit<Consistency, 'promptSource'> {
   const pages = splitPages(text);
-  const items: ConsistencyItem[] = [];
+  const candidates: ConsistencyItem[] = [];
   const dropped: string[] = [];
 
   for (const r of Array.isArray(parsed?.items) ? parsed.items : []) {
-    const metric = String(r?.metric || '').trim();
+    const metric = String(r?.metric || '').trim().slice(0, MAX_METRIC_CHARS);
     if (!metric) continue;
-    const status: ConsistencyStatus = STATUSES.has(r?.status) ? r.status : 'single';
+    // 本章只保留重点冲突和少量高价值单点。
+    if (r?.status !== 'conflict' && r?.status !== 'single') continue;
+    const status = r.status as ConsistencyStatus;
 
     const seen = new Set<string>();
     const values: ConsistencyItem['values'] = [];
     for (const v of Array.isArray(r?.values) ? r.values : []) {
       const quote = String(v?.quote || '').trim().replace(/^[「“"]|[」”"]$/g, '');
+      if (!quote || quote.length > MAX_QUOTE_CHARS) continue;
       const at = locateAt(quote, pages);
       const key = norm(quote);
       if (at === undefined || seen.has(key)) continue;
       seen.add(key);
       values.push({ quote, page: at.page, doc: at.doc });
+      if (values.length === 2) break;
     }
 
     const need = status === 'single' ? 1 : 2;
@@ -68,17 +78,29 @@ export function buildConsistency(parsed: any, text: string): Omit<Consistency, '
     }
     const severity: Severity | null =
       status === 'conflict' ? (SEVERITIES.has(r?.severity) ? r.severity : '重要') : null;
-    items.push({ metric, status, severity, values, impact: String(r?.impact || '').trim() });
+    candidates.push({
+      metric,
+      status,
+      severity,
+      values,
+      impact: String(r?.impact || '').trim().slice(0, MAX_IMPACT_CHARS),
+    });
   }
 
-  // 冲突排前面、致命排最前：投资人先看到的那几条，报告里也要先出现。
-  const rank = (i: ConsistencyItem) =>
-    i.status === 'conflict' ? ['致命', '重要', '可选'].indexOf(i.severity!) : i.status === 'single' ? 3 : 4;
-  items.sort((a, b) => rank(a) - rank(b));
+  // Keep all retained conflicts ahead of selected single-point findings; rank conflicts by severity.
+  const conflicts = candidates
+    .filter((i) => i.status === 'conflict')
+    .sort((a, b) => ['致命', '重要', '可选'].indexOf(a.severity!) - ['致命', '重要', '可选'].indexOf(b.severity!));
+  const singles = candidates.filter((i) => i.status === 'single');
+  const items = [
+    ...conflicts.slice(0, MAX_CONFLICT_ITEMS),
+    ...singles.slice(0, MAX_SINGLE_ITEMS),
+  ];
+  const omitted = candidates.length - items.length;
 
   const counts = { conflict: 0, consistent: 0, single: 0 };
   for (const i of items) counts[i.status]++;
-  return { items, counts, dropped };
+  return { items, counts, omitted, dropped };
 }
 
 function buildMessages(method: string, text: string) {
@@ -88,8 +110,10 @@ function buildMessages(method: string, text: string) {
 ---
 ## 输出（系统规定，必须遵守）
 - 每条 values 里的 quote 必须**逐字照抄** BP 原文中一段连续文字（10-60 字，不改写、不拼接、不加省略号、不写页码）。页码由系统按引文位置自己算。
-- 口径冲突 / 多页一致：values 至少两条，且是不同位置的两段原文。单点无对照：values 一条。
-- status 只能是 conflict / consistent / single；severity 只对 conflict 填，只能是 致命 / 重要 / 可选。
+- 只输出重点口径冲突（最多 12 条）和关键单点无对照（最多 5 条）；不输出多页一致项，也不为凑数补条目。超过上限时优先保留致命、重要冲突。
+- 口径冲突：values 必须恰好两条不同原文；单点无对照：values 一条。不要为同一指标堆多段引文。
+- status 只能是 conflict / single；severity 只对 conflict 填，只能是 致命 / 重要 / 可选。
+- metric 不超过 40 字，impact 不超过 120 字；impact 一两句话说明实际影响，不复述引文。
 - 原文里有附件时，BP 和附件对同一指标说法不一样（如 BP 写年收入 2000 万、附件里的财务表是 800 万）也是口径冲突，而且往往是最重要的那种。
 - 没发现任何可比对的指标就给空数组，不要凑。
 

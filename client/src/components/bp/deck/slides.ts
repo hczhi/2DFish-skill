@@ -118,15 +118,17 @@ export function buildSlides(r: any, meta: DeckMeta): { slides: Slide[]; skipped:
     const fatal = conflicts.filter((x: any) => x.severity === '致命').length
     add({
       id: 'consistency', kind: 'consistency', part: 1,
-      title: conflicts.length ? `BP 里有 ${conflicts.length} 处数字前后不一致${fatal ? `，其中 ${fatal} 处投资人会直接追问` : ''}` : `${cs.counts.consistent} 项关键数字前后一致，经得起交叉翻看`,
+      title: conflicts.length
+        ? `重点审计发现 ${conflicts.length} 处数字口径冲突${fatal ? `，其中 ${fatal} 处投资人会直接追问` : ''}`
+        : `未发现重点口径冲突${cs.counts.single ? `，另有 ${cs.counts.single} 项关键指标只出现一次` : ''}`,
       d: {
-        counts: cs.counts,
+        counts: { ...cs.counts, omitted: cs.omitted || 0 },
         conflicts: conflicts.slice(0, 3).map((x: any) => ({
           metric: x.metric, light: LEVEL_LIGHT[x.severity] || 'info', severity: x.severity,
           values: x.values.slice(0, 2).map((v: any) => ({ quote: cut(v.quote, 26), page: v.page, doc: v.doc })), impact: cut(x.impact, 70),
         })),
       },
-      foot: '来源：BP 原文（每条引文都已在 BP 中定位）',
+      foot: '来源：BP 原文（优先展示重点冲突和关键单点，每条引文都已定位）',
     })
   } else skip('一致性', '这一章没跑出结果')
 

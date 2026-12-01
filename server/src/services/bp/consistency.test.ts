@@ -45,4 +45,58 @@ describe('BP 一致性交叉表', () => {
     );
     expect(r.items[0].values.map((v) => v.page)).toEqual([3, 9]);
   });
+
+  it('只保留有优先级的发现，并在服务端限制条数和字段长度', () => {
+    const conflicts = Array.from({ length: 15 }, (_, i) => ({
+      metric: `指标${i}-${'x'.repeat(45)}`,
+      status: 'conflict',
+      severity: i === 14 ? '致命' : '可选',
+      values: [
+        { quote: `冲突${i}原文A 数值100万元` },
+        { quote: `冲突${i}原文B 数值200万元` },
+        { quote: `冲突${i}原文C 数值300万元` },
+      ],
+      impact: '影响说明'.repeat(40),
+    }));
+    const singles = Array.from({ length: 7 }, (_, i) => ({
+      metric: `单点指标${i}`,
+      status: 'single',
+      values: [{ quote: `单点${i}唯一披露 数值${i}万元` }],
+      impact: '关键单点说明',
+    }));
+    const allQuotes = [
+      ...conflicts.flatMap((x) => x.values.map((v) => v.quote)),
+      ...singles.flatMap((x) => x.values.map((v) => v.quote)),
+      '前后完全一致 数值100万元',
+    ];
+    const r = buildConsistency({
+      items: [...conflicts, ...singles, {
+        metric: '一致项',
+        status: 'consistent',
+        values: [{ quote: '前后完全一致 数值100万元' }, { quote: '前后完全一致 数值100万元' }],
+      }],
+    }, allQuotes.join('\n'));
+
+    expect(r.items).toHaveLength(17);
+    expect(r.counts).toEqual({ conflict: 12, consistent: 0, single: 5 });
+    expect(r.omitted).toBe(5);
+    expect(r.items[0].severity).toBe('致命');
+    expect(r.items.every((x) => x.values.length <= 2)).toBe(true);
+    expect(r.items.every((x) => x.metric.length <= 40 && x.impact.length <= 120)).toBe(true);
+    expect(r.items.flatMap((x) => x.values).every((v) => v.quote.length <= 60)).toBe(true);
+  });
+
+  it('拒绝超过引文长度上限的证据，不把它当成已核验发现', () => {
+    const quote = '这是一个超过六十个字符的引用'.repeat(6);
+    const r = buildConsistency({
+      items: [{
+        metric: '收入',
+        status: 'single',
+        values: [{ quote }],
+      }],
+    }, quote);
+
+    expect(r.items).toEqual([]);
+    expect(r.dropped).toEqual(['收入']);
+  });
 });

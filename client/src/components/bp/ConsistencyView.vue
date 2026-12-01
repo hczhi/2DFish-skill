@@ -11,6 +11,7 @@ export interface Consistency {
     impact: string
   }[]
   counts: { conflict: number; consistent: number; single: number }
+  omitted?: number
   dropped: string[]
   promptSource: 'skill' | 'default'
 }
@@ -21,15 +22,15 @@ const STATUS_TEXT = { conflict: '口径冲突', consistent: '多页一致', sing
 
 <template>
   <div class="bc-sum">
-    <span>共比对 {{ data.items.length }} 个指标</span>
+    <span>重点发现 {{ data.items.length }} 项</span>
     <span class="c">{{ data.counts.conflict }} 处口径冲突</span>
     <span>{{ data.counts.single }} 处单点无对照</span>
-    <span>{{ data.counts.consistent }} 处多页一致</span>
   </div>
+  <div class="pending">优先展示重点冲突和关键单点，不穷举多页一致项<span v-if="data.omitted">；另有 {{ data.omitted }} 项低优先级发现未展示</span>。</div>
   <div v-if="data.dropped.length" class="warn x-sys">
-    模型还报了 {{ data.dropped.length }} 条（{{ data.dropped.join('、') }}），但它引的原文在 BP 里找不到或只核得上一处，已丢掉不显示 —— 这几条可能是模型补出来的。
+    模型还报了 {{ data.dropped.length }} 条（{{ data.dropped.join('、') }}），但原文无法核实、引文过长或有效对照不足，已丢弃。
   </div>
-  <p v-if="!data.items.length" class="pending">没有找到可以比对的指标。</p>
+  <p v-if="!data.items.length" class="pending">没有找到需要重点提示的冲突或关键单点。</p>
   <div class="x-list">
   <div v-for="(it, i) in data.items" :key="i" :class="['bc-item', `bc-${it.status}`]">
     <div class="bc-head">
