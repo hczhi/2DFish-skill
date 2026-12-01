@@ -12,6 +12,7 @@ export interface Team {
   members: { name: string; role: string; bio: string; signals: { text: string; src: number[] }[]; gaps: string; verifyPath: string; status: string }[]
   advice: string[]
   droppedSignals: number
+  excludedSources?: { n: number; title: string; url: string; reason: string }[]
   queries: string[]
   failedQueries: { q: string; error: string }[]
   sources: { n: number; title: string; url: string; published: string; tier?: 0 | 1 | 2 | 3 | 4; domain?: string; stale?: boolean }[]
@@ -52,5 +53,18 @@ const MS: Record<string, string> = { 已核实: 'ok', 部分核实: 'pt', 待外
     <div class="inner-h">核实与补强建议</div>
     <div class="callout callout-warn"><ul class="dot"><li v-for="a in data.advice" :key="a">{{ a }}</li></ul></div>
   </template>
+  <div v-if="data.excludedSources?.length" class="muted x-sys team-filter-note">
+    已有 {{ data.excludedSources.length }} 条来源因身份不匹配、同名歧义或超出资料上限而未发送给模型。
+    <details>
+      <summary>查看排除来源</summary>
+      <ul>
+        <li v-for="source in data.excludedSources" :key="source.n">
+          [{{ source.n }}]
+          <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a>
+          <span>：{{ source.reason }}</span>
+        </li>
+      </ul>
+    </details>
+  </div>
   <SourcesList :prefix="P" title="团队核验" chapter="team" step="team" :sources="data.sources" :queries="data.queries" :failed-queries="data.failedQueries" />
 </template>

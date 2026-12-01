@@ -1,5 +1,5 @@
 import type { FactCard } from './factCardService.js';
-import { gatherSources, nameBacked, srcList, DOCS_RULES, type Source, type ExtraSource } from './sources.js';
+import { gatherSources, nameBacked, srcList, DOCS_RULES, TIER_LABEL, type Source, type Gathered, type ExtraSource } from './sources.js';
 import { bpJson } from './llm.js';
 import { bpMethod, TEAM_SLOT, TEAM_METHOD } from './prompts.js';
 import { norm } from './quotes.js';
@@ -14,6 +14,27 @@ import type { Keywords } from './keywordsService.js';
 // 这一章不打断流水线：团队页没写人名时整章 skipped 并说原因。
 
 const MAX_MEMBERS = 5;
+const MAX_TEAM_SOURCES = 12;
+const MAX_TEAM_PASSAGE_CHARS = 900;
+const MAX_TEAM_DOCS_CHARS = 12_000;
+const ORG_MARKERS = [
+  '计算机科学与工程学院', '研究生院', '数据中心', '实验室', '研究中心', '研究院', '研究所',
+  '工程院', '科学院', '大学', '学院', '学会', '协会', '专委会', '委员会', '集团', '公司',
+  '电信', '科技', '中心',
+];
+const NAME_SUFFIXES = [
+  '院士', '博士后', '博士', '硕士', '教授', '研究员', '学者', '先生', '女士',
+  '创始人', '联合创始人', '董事长', '副总裁', '总裁', '院长', '主任', '校长',
+  '现任', '曾任', '担任', '任职', '在', '于', '的', '是', '为', '他', '她',
+];
+const AMBIGUOUS_PAGE = /多义词|共\s*\d+\s*个义项|更多义项|同名人物|人物消歧/;
+const ANCHOR_ALIASES: Record<string, string[]> = {
+  '北京大学': ['北大', 'pekinguniversity'],
+  '牛津大学': ['oxforduniversity', 'universityofoxford'],
+  '南洋理工大学': ['nanyangtechnologicaluniversity', 'ntu'],
+  '中国工程院': ['chineseacademyofengineering'],
+  '新加坡工程院': ['singaporeacademyofengineering', 'saeng'],
+};
 
 export type Level = '强' | '中' | '弱' | '待核实';
 const LEVELS = new Set<Level>(['强', '中', '弱', '待核实']);
@@ -38,7 +59,140 @@ export interface Team {
   queries: string[];
   failedQueries: { q: string; error: string }[];
   sources: Source[];
+  excludedSources: { n: number; title: string; url: string; reason: string }[];
   promptSource: 'skill' | 'default';
+}
+
+export interface TeamEvidenceSelection {
+  sources: Source[];
+  contents: Map<number, string>;
+  docs: string;
+  excludedSources: Team['excludedSources'];
+}
+
+function hasWholeName(text: string, name: string): boolean {
+  if (!name || !text) return false;
+  if (!/[一-龥]/.test(name)) {
+    return new RegExp(`(^|[^A-Za-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^A-Za-z0-9])`, 'i').test(text);
+  }
+  let at = text.indexOf(name);
+  while (at >= 0) {
+    const after = text.slice(at + name.length);
+    const next = after[0] || '';
+    if (!/[\u3400-\u9fff]/.test(next) || NAME_SUFFIXES.some((suffix) => after.startsWith(suffix))) return true;
+    at = text.indexOf(name, at + 1);
+  }
+  return false;
+}
+
+function affiliationAnchors(bio: string, name: string): string[] {
+  const anchors = new Set<string>();
+  const clauses = bio.replaceAll(name, '').split(/[，,、；;：:（）()\n]/);
+  for (const clause of clauses) {
+    const text = clause.replace(/^(?:曾任|曾担任|现任|前任|前|任职于|就职于|担任|加入|毕业于|来自|兼任)+/, '');
+    for (const marker of ORG_MARKERS) {
+      const end = text.indexOf(marker);
+      if (end < 0) continue;
+      let start = end;
+      while (start > 0 && /[一-龥A-Za-z0-9&.+-]/.test(text[start - 1]) && end - start < 24) start--;
+      let anchor = text.slice(start, end + marker.length)
+        .replace(/^(?:曾任|曾担任|现任|前任|前|任职于|就职于|担任|加入|毕业于|来自|兼任)+/, '');
+      if (anchor.length >= 4) {
+        anchors.add(anchor);
+        for (const prefix of ['中国', '新加坡']) {
+          if (anchor.startsWith(prefix) && anchor.length - prefix.length >= 4) anchors.add(anchor.slice(prefix.length));
+        }
+      }
+    }
+    for (const acronym of text.match(/[A-Z][A-Z0-9&.-]{1,}/g) || []) anchors.add(acronym);
+  }
+  for (const [anchor, aliases] of Object.entries(ANCHOR_ALIASES)) {
+    if (anchors.has(anchor)) for (const alias of aliases) anchors.add(alias);
+  }
+  return [...anchors].filter((a) => norm(a).length >= 2);
+}
+
+function matchingAnchor(member: TeamEvidenceRosterMember, passage: string): string | null {
+  const normalized = norm(passage);
+  return affiliationAnchors(member.bio, member.name)
+    .sort((a, b) => b.length - a.length)
+    .find((anchor) => normalized.includes(norm(anchor))) || null;
+}
+
+type TeamEvidenceRosterMember = { name: string; role: string; bio: string };
+
+function boundedPassage(text: string, name: string, anchor: string): string {
+  if (text.length <= MAX_TEAM_PASSAGE_CHARS) return text;
+  const nameAt = text.indexOf(name);
+  const anchorAt = text.toLowerCase().indexOf(anchor.toLowerCase());
+  if (nameAt < 0 || anchorAt < 0) return text.slice(0, MAX_TEAM_PASSAGE_CHARS);
+  const start = Math.min(nameAt, anchorAt);
+  const end = Math.max(nameAt + name.length, anchorAt + anchor.length);
+  if (end - start <= MAX_TEAM_PASSAGE_CHARS) {
+    const from = Math.max(0, Math.min(start - 180, text.length - MAX_TEAM_PASSAGE_CHARS));
+    return text.slice(from, from + MAX_TEAM_PASSAGE_CHARS);
+  }
+  const window = (at: number, length: number) => {
+    const from = Math.max(0, at - 180);
+    return text.slice(from, Math.min(text.length, at + length + 180));
+  };
+  const excerpt = `${window(nameAt, name.length)}\n…\n${window(anchorAt, anchor.length)}`;
+  return excerpt.slice(0, MAX_TEAM_PASSAGE_CHARS);
+}
+
+/** 只让可归属到成员的短摘录进入模型；完整全文仅在本地做后置引用核验。 */
+export function selectTeamEvidence(
+  roster: TeamEvidenceRosterMember[],
+  gathered: Pick<Gathered, 'sources' | 'contents' | 'passages'>
+): TeamEvidenceSelection {
+  const sources: Source[] = [];
+  const contents = new Map<number, string>();
+  const docs: string[] = [];
+  const excludedSources: Team['excludedSources'] = [];
+  let docsChars = 0;
+
+  for (const source of gathered.sources) {
+    const passage = gathered.passages.get(source.n) || '';
+    const full = gathered.contents.get(source.n) || '';
+    const pageContext = `${source.title}\n${passage}\n${full.slice(0, 4_000)}`;
+    let reason = '';
+    let matched: { member: TeamEvidenceRosterMember; anchor: string } | undefined;
+
+    if (AMBIGUOUS_PAGE.test(pageContext)) {
+      reason = '疑似同名/多义词页面';
+    } else {
+      for (const member of roster) {
+        if (!hasWholeName(`${source.title}\n${passage}`, member.name)) continue;
+        const anchor = matchingAnchor(member, passage);
+        if (anchor) {
+          matched = { member, anchor };
+          break;
+        }
+      }
+      if (!matched) {
+        const nameHit = roster.some((member) => hasWholeName(`${source.title}\n${passage}`, member.name));
+        reason = nameHit ? '姓名命中，但摘录未命中该成员的履历/机构锚点' : '摘录中未找到名单成员的完整姓名';
+      }
+    }
+
+    if (!reason && matched) {
+      const excerpt = boundedPassage(passage, matched.member.name, matched.anchor);
+      const meta = `[${source.n}] 〔${TIER_LABEL[source.tier]}〕${source.title.slice(0, 160)}（${source.domain || '本地文件'} · ${source.published || '未标日期'}）`;
+      const block = `${meta}\n${excerpt}`;
+      if (sources.length >= MAX_TEAM_SOURCES) reason = `超过团队评估来源上限（${MAX_TEAM_SOURCES} 条）`;
+      else if (docsChars + block.length > MAX_TEAM_DOCS_CHARS) reason = '超过团队评估资料总长度上限';
+      else {
+        sources.push(source);
+        contents.set(source.n, full);
+        docs.push(block);
+        docsChars += block.length;
+      }
+    }
+
+    if (reason) excludedSources.push({ n: source.n, title: source.title, url: source.url, reason });
+  }
+
+  return { sources, contents, docs: docs.join('\n\n'), excludedSources };
 }
 
 const str = (v: any) => String(v ?? '').trim();
@@ -100,7 +254,7 @@ export function buildTeam(parsed: any, roster: { name: string; role: string; bio
 
 const skipped = (reason: string): Team => ({
   skipped: reason, overall: { level: '待核实', note: '' }, dims: [], members: [], advice: [], droppedSignals: 0,
-  queries: [], failedQueries: [], sources: [], promptSource: 'default',
+  queries: [], failedQueries: [], sources: [], excludedSources: [], promptSource: 'default',
 });
 
 export async function runTeam(input: {
@@ -121,7 +275,15 @@ export async function runTeam(input: {
   } catch (e: any) {
     return { ...skipped(String(e?.message || e)), members: roster.map((r) => ({ ...r, signals: [], gaps: '', verifyPath: '', status: '待外部核实' as const })) };
   }
+  const evidence = selectTeamEvidence(roster, g);
   const method = bpMethod(TEAM_SLOT, TEAM_METHOD);
+  if (!evidence.sources.length) {
+    return {
+      ...skipped(`检索到 ${g.sources.length} 条资料，但没有来源同时匹配成员完整姓名和履历锚点，未将这些资料发送给模型。`),
+      members: roster.map((r) => ({ ...r, signals: [], gaps: '公开资料尚未能与该成员的身份/履历可靠对应。', verifyPath: '核对官方简介、前雇主资料、论文或专利原文', status: '待外部核实' as const })),
+      queries: g.queries, failedQueries: g.failedQueries, excludedSources: evidence.excludedSources, promptSource: method.origin,
+    };
+  }
   const parsed = await bpJson({
     system: `${method.text}
 
@@ -135,11 +297,12 @@ export async function runTeam(input: {
 只输出 JSON：
 {"overall":{"level":"","note":""},"dims":{"fmf":{"level":"","evidence":"","gap":""},"complement":{},"external":{}},
  "members":[{"name":"","signals":[{"text":"","src":[1]}],"gaps":"","verify_path":""}],"advice":[""]}`,
-    user: `## 团队名单（来自 BP 事实卡）\n${roster.map((m) => `- ${m.name}（${m.role}）：${m.bio}`).join('\n')}\n\n## 公司\n${company}\n\n${DOCS_RULES}\n\n## 检索资料（编号即 src）\n${g.docs}`,
+    user: `## 团队名单（来自 BP 事实卡）\n${roster.map((m) => `- ${m.name}（${m.role}）：${m.bio}`).join('\n')}\n\n## 公司\n${company}\n\n${DOCS_RULES}\n\n## 检索资料（编号即 src；均通过身份与相关性筛选）\n${evidence.docs}`,
     userId: input.userId, operation: 'team', label: '团队竞争力评估', filename: input.filename, maxTokens: 10_000,
   });
   return {
-    skipped: null, ...buildTeam(parsed, roster, g.contents),
-    queries: g.queries, failedQueries: g.failedQueries, sources: g.sources, promptSource: method.origin,
+    skipped: null, ...buildTeam(parsed, roster, evidence.contents),
+    queries: g.queries, failedQueries: g.failedQueries, sources: evidence.sources,
+    excludedSources: evidence.excludedSources, promptSource: method.origin,
   };
 }

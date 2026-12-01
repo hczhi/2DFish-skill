@@ -47,6 +47,8 @@ export interface Gathered {
   sources: Source[];
   /** 编号 → 正文（核验用，不下发前端）。 */
   contents: Map<number, string>;
+  /** 编号 → 已挑选的资料段落（模型输入）。 */
+  passages: Map<number, string>;
   /** 给模型的资料块。 */
   docs: string;
   /** 超出资料预算被裁掉的条数（按 tier / 相关度从后往前裁）。 */
@@ -230,6 +232,7 @@ export async function gatherSources(
     failedQueries,
     sources,
     contents: new Map(kept.map((s, i) => [start + i, s.full])),
+    passages: new Map(kept.map((s, i) => [start + i, s.passage])),
     docs: kept
       .map((s, i) => {
         const m = sources[i];
@@ -263,6 +266,7 @@ export function mergeGathered(a: Gathered, b: Gathered): Gathered {
     failedQueries: [...a.failedQueries, ...b.failedQueries],
     sources: [...a.sources, ...b.sources],
     contents: new Map([...a.contents, ...b.contents]),
+    passages: new Map([...a.passages, ...b.passages]),
     docs: [a.docs, b.docs].filter(Boolean).join('\n\n'),
     trimmed: a.trimmed + b.trimmed,
   };
