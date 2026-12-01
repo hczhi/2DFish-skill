@@ -83,9 +83,9 @@ beforeEach(() => {
   getDatabase().prepare('UPDATE ai_providers SET no_thinking_form = NULL').run();
 });
 
-const call = (noThinking?: boolean) =>
+const call = (noThinking?: boolean, content = 'hi') =>
   aiGateway(
-    { messages: [{ role: 'user', content: 'hi' }] },
+    { messages: [{ role: 'user', content }] },
     { userId: USER, source: 'consult', operation: 'draft:self', noThinking, maxRetries: 0 }
   );
 
@@ -199,6 +199,35 @@ describe('ai_logs 里的思维链用量（107）', () => {
     };
     await call(true);
     expect(lastLog()).toEqual({ r: 900, f: 'length' });
+  });
+});
+
+describe('AI 调用失败日志（134）', () => {
+  it('上游返回 400 时记录操作、HTTP 状态、请求体和错误详情', async () => {
+    reject400 = 1;
+    reject400Message = 'Input data may contain inappropriate content.';
+    await expect(call(false, '{"api_key":"super-secret-value","token":"private-token"}'))
+      .rejects.toThrow(/inappropriate content/);
+
+    const log = getDatabase().prepare(`
+      SELECT source, operation, status, http_status, request_body, error_body, input_tokens, output_tokens
+      FROM ai_logs ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get() as {
+      source: string; operation: string; status: string; http_status: number;
+      request_body: string; error_body: string; input_tokens: number; output_tokens: number;
+    };
+    expect(log).toMatchObject({
+      source: 'consult',
+      operation: 'draft:self',
+      status: 'failed',
+      http_status: 400,
+      input_tokens: 0,
+      output_tokens: 0,
+    });
+    expect(log.request_body).toContain('[REDACTED]');
+    expect(log.request_body).not.toContain('super-secret-value');
+    expect(log.request_body).not.toContain('private-token');
+    expect(log.error_body).toContain('Input data may contain inappropriate content');
   });
 });
 

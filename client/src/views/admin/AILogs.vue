@@ -25,7 +25,8 @@
     </div>
 
     <p class="hint">
-      每一行是一次与 LLM 的完整往返。点「查看」看完整输入（含系统拼装的 skill / 禁用库等上下文）、完整输出与 token。
+      每一行是一次与 LLM 的调用，失败的上游请求也会记录。点「查看」看完整输入和错误详情；
+      成功请求还会显示完整输出与 token。
       「渠道」列区分这次调用烧的是平台的 key 还是该用户专属渠道的 key。
       <b>「思维链」列是「接入点上勾的『不使用深度思考』到底生效了没」的唯一证据</b>：数字 &gt; 0
       说明它照旧在想（那一档换个模型才快得起来，勾选框在这条接入点上没用）；「上游没报」是这条网关
@@ -53,22 +54,28 @@
           <tr v-for="log in logs" :key="log.id">
             <td class="mono">{{ fmtTime(log.created_at) }}</td>
             <td><span class="hc-badge hc-badge-blue">{{ log.source }}</span></td>
-            <td>{{ log.operation }}</td>
+            <td>
+              {{ log.operation }}
+              <span v-if="log.status === 'failed'" class="hc-badge hc-badge-red">
+                失败{{ log.http_status ? ` ${log.http_status}` : '' }}
+              </span>
+            </td>
             <td class="mono dim">{{ log.model }}</td>
             <td>
               <span :class="['hc-badge', log.provider_owner === 'dedicated' ? 'hc-badge-green' : 'hc-badge-gray']">
                 {{ log.provider_owner === 'dedicated' ? '专属' : '平台' }}
               </span>
             </td>
-            <td class="num">{{ log.input_tokens }}</td>
+            <td class="num">{{ log.status === 'failed' ? '—' : log.input_tokens }}</td>
             <td class="num">
-              {{ log.output_tokens }}
+              {{ log.status === 'failed' ? '—' : log.output_tokens }}
               <!-- 截断必须在列表上就出声：正文断在半句、接口 200，看起来只是「模型没答完」。 -->
               <span v-if="log.finish_reason === 'length'" class="hc-badge hc-badge-red" title="被 max_tokens 切断，正文不完整">截断</span>
             </td>
             <td class="num">
               <!-- null = 上游没报这个明细（≠ 想了 0 个）。显示成 0 的话读起来是「已经关掉了」。 -->
-              <span v-if="log.reasoning_tokens == null" class="dim" title="这条网关不返回 reasoning_tokens，关没关测不出来">上游没报</span>
+              <span v-if="log.status === 'failed'" class="dim" title="请求未成功，没有 token 用量">—</span>
+              <span v-else-if="log.reasoning_tokens == null" class="dim" title="这条网关不返回 reasoning_tokens，关没关测不出来">上游没报</span>
               <span v-else-if="log.reasoning_tokens > 0" class="hc-badge hc-badge-red" :title="`这次思维链花了 ${log.reasoning_tokens} tok，和正文分同一份 max_tokens`">
                 {{ log.reasoning_tokens }}
               </span>
@@ -97,6 +104,9 @@
           <div>
             <span class="hc-badge hc-badge-blue">{{ detail?.source }}</span>
             <span class="d-op">{{ detail?.operation }}</span>
+            <span v-if="detail?.status === 'failed'" class="hc-badge hc-badge-red">
+              请求失败{{ detail.http_status ? ` · HTTP ${detail.http_status}` : '' }}
+            </span>
           </div>
           <button class="d-x" @click="detailOpen = false">✕</button>
         </div>
@@ -104,8 +114,9 @@
         <div class="d-body" v-if="detail">
           <div class="d-meta">
             <span>模型 <b class="mono">{{ detail.model }}</b></span>
-            <span>输入 <b>{{ detail.input_tokens }}</b> tok</span>
-            <span>输出 <b>{{ detail.output_tokens }}</b> tok<b v-if="detail.finish_reason === 'length'" class="warn-ink">（截断）</b></span>
+            <span>结果 <b :class="{ 'warn-ink': detail.status === 'failed' }">{{ detail.status === 'failed' ? '失败' : '成功' }}</b></span>
+            <span>输入 <b>{{ detail.status === 'failed' ? '—' : detail.input_tokens }}</b><template v-if="detail.status !== 'failed'"> tok</template></span>
+            <span>输出 <b>{{ detail.status === 'failed' ? '—' : detail.output_tokens }}</b><template v-if="detail.status !== 'failed'"> tok</template><b v-if="detail.finish_reason === 'length'" class="warn-ink">（截断）</b></span>
             <span>思维链 <b :class="{ 'warn-ink': (detail.reasoning_tokens || 0) > 0 }">
               {{ detail.reasoning_tokens == null ? '上游没报' : detail.reasoning_tokens + ' tok' }}
             </b></span>
@@ -123,12 +134,20 @@
             <pre class="d-pre">{{ prettyRequest }}</pre>
           </div>
 
+          <div v-if="detail.status === 'failed'" class="d-sec">
+            <div class="d-sec-head">
+              <span>上游错误详情</span>
+              <button class="copy-btn" @click="copy(detail.error_body || '')">复制</button>
+            </div>
+            <pre class="d-pre">{{ detail.error_body || '（上游未返回错误详情）' }}</pre>
+          </div>
+
           <div class="d-sec">
             <div class="d-sec-head">
-              <span>完整输出</span>
+              <span>模型输出</span>
               <button class="copy-btn" @click="copy(detail.response_body || '')">复制</button>
             </div>
-            <pre class="d-pre">{{ detail.response_body || '（无内容 / 老记录未记全文）' }}</pre>
+            <pre class="d-pre">{{ detail.response_body || (detail.status === 'failed' ? '（请求失败，没有模型输出）' : '（无内容 / 老记录未记全文）') }}</pre>
           </div>
         </div>
         <div class="d-body" v-else>
@@ -156,6 +175,8 @@ interface LogRow {
   reasoning_tokens?: number | null
   /** 'length' = 被 max_tokens 切断；null = 上游没给 */
   finish_reason?: string | null
+  status?: 'success' | 'failed'
+  http_status?: number | null
   request_summary: string | null
   user_id: string | null
   provider_id?: string | null
@@ -163,6 +184,7 @@ interface LogRow {
   created_at: string
   request_body?: string | null
   response_body?: string | null
+  error_body?: string | null
 }
 
 const logs = ref<LogRow[]>([])

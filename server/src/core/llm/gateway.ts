@@ -762,6 +762,9 @@ export async function aiGateway(
       form.body
     );
   } catch (e) {
+    logFailedCall({
+      options, model, providerId, providerOwner, messages: params.messages, startedAt: startTime, error: e,
+    });
     // 失败不扣点：没拿到结果的调用出现在他的账单上，他只会以为「扣了点却什么都没给」。
     releasePoints(hold);
     throw e;
@@ -872,6 +875,7 @@ export async function aiGatewayStream(
   // 流式那条路径会静默照旧带思维链跑 —— 而流式的现象恰好是「首字来得很慢」，
   // 看起来像网络慢，没有任何一处说得出真实成因。
   let stream: Awaited<ReturnType<typeof client.chat.completions.create>> & AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+  const startedAt = Date.now();
   try {
     stream = await withNoThinking<typeof stream>(noThinking, options.operation, (extra) =>
       client.chat.completions.create(
@@ -882,6 +886,9 @@ export async function aiGatewayStream(
       form.body
     );
   } catch (e) {
+    logFailedCall({
+      options, model, providerId, providerOwner, messages: params.messages, startedAt, error: e,
+    });
     releasePoints(hold);
     throw e;
   }
@@ -900,16 +907,98 @@ export async function aiGatewayStream(
     );
   };
 
-  return { stream, model, client, onComplete };
+  const loggedStream = (async function* () {
+    try {
+      for await (const chunk of stream) yield chunk;
+    } catch (error) {
+      logFailedCall({
+        options, model, providerId, providerOwner, messages: params.messages, startedAt, error,
+      });
+      throw error;
+    }
+  })();
+
+  return { stream: loggedStream, model, client, onComplete };
 }
 
 /** 序列化 messages 存日志；超大体量截断，避免个别超长 prompt 撑爆单行。 */
 function safeStringify(v: unknown): string {
   try {
-    const s = JSON.stringify(v);
+    const s = JSON.stringify(redactSecrets(v));
     const MAX = 200_000; // ~200KB/条，够存完整上下文，又不至于失控
     return s.length > MAX ? s.slice(0, MAX) + '…[truncated]' : s;
   } catch {
     return '';
   }
+}
+
+function redactSecrets(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const scrubbed = value
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+      .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_API_KEY]');
+    if (/^\s*[\[{]/.test(scrubbed)) {
+      try {
+        return JSON.stringify(redactSecrets(JSON.parse(scrubbed)));
+      } catch { /* Keep ordinary text unchanged. */ }
+    }
+    return scrubbed;
+  }
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [
+        key,
+        /^(?:api[_-]?key|x-api-key|authorization|token|access[_-]?token|refresh[_-]?token|secret|password)$/i.test(key)
+          ? '[REDACTED]'
+          : redactSecrets(child),
+      ])
+    );
+  }
+  return value;
+}
+
+function logFailedCall(input: {
+  options: GatewayOptions;
+  model: string;
+  providerId?: string | null;
+  providerOwner?: 'platform' | 'dedicated';
+  messages: unknown;
+  startedAt: number;
+  error: unknown;
+}) {
+  const e = input.error as any;
+  const rawStatus = e?.status ?? e?.response?.status;
+  const httpStatus = Number.isInteger(rawStatus) ? rawStatus : null;
+  const details: Record<string, unknown> = {
+    message: String(e?.message || input.error),
+    ...(httpStatus !== null ? { status: httpStatus } : {}),
+  };
+  for (const key of ['code', 'type', 'param', 'request_id']) {
+    const value = e?.[key] ?? e?.error?.[key];
+    if (value != null) details[key] = value;
+  }
+  const upstream = e?.error ?? e?.response?.data;
+  if (upstream != null) details.upstream = upstream;
+  let errorBody = safeStringify(details);
+  const MAX_ERROR_CHARS = 20_000;
+  if (errorBody.length > MAX_ERROR_CHARS) errorBody = `${errorBody.slice(0, MAX_ERROR_CHARS)}…[truncated]`;
+
+  logAIUsage(
+    input.options.source,
+    input.options.operation,
+    input.model,
+    0,
+    0,
+    Date.now() - input.startedAt,
+    input.options.requestSummary,
+    input.options.userId,
+    safeStringify(input.messages),
+    '',
+    input.providerId,
+    input.providerOwner,
+    null,
+    null,
+    { status: 'failed', httpStatus, errorBody }
+  );
 }

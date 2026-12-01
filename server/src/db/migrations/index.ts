@@ -132,6 +132,7 @@ import { migration_130 } from './130_bp_benchmarks.js';
 import { migration_131 } from './131_seed_bp_p1_skills.js';
 import { migration_132 } from './132_bp_pitch_sessions.js';
 import { migration_133 } from './133_seed_bp_pitch_skill.js';
+import { migration_134 } from './134_ai_log_failures.js';
 import { migration_117 } from './117_broll_templates.js';
 
 export const allMigrations: Migration[] = [
@@ -267,4 +268,5 @@ export const allMigrations: Migration[] = [
   migration_131,
   migration_132,
   migration_133,
+  migration_134,
 ];
